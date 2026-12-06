@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from cold_dairy_recall.core.tie_grouping import (
+    TieGroupBlock,
+    build_tie_group_blocks,
+    split_blocks_by_capacity,
+    summarize_tie_groups,
+)
 from cold_dairy_recall.shelf_pos_debiaser.contracts import (
     DebiasedRestockItem,
     ShelfDebiasConfig,
@@ -16,11 +22,17 @@ from cold_dairy_recall.shelf_pos_debiaser.ips_reweighter import (
     compute_snips_scores,
     compute_top_tier_share,
     estimate_examination_propensity,
+    final_score_key,
 )
 
 
 class ShelfPosDebiaserService:
-    """Re-ranks compliant chilled dairy candidates by removing top-shelf position exposure bias."""
+    """Re-ranks compliant chilled dairy candidates by removing top-shelf position exposure bias.
+
+    The final ranking keeps same-score/same-evidence cohorts together: members share
+    one ``final_rank`` and one tie group, and the finite capacity split defers an
+    oversized group wholesale instead of slicing it at the cutoff.
+    """
 
     def __init__(self, default_config: ShelfDebiasConfig | None = None) -> None:
         self.default_config = default_config or ShelfDebiasConfig()
@@ -41,6 +53,7 @@ class ShelfPosDebiaserService:
                 mean_ips_weight=0.0,
                 top_tier_exposure_share_before=0.0,
                 top_tier_exposure_share_after=0.0,
+                tie_groups=(),
             )
 
         projections: list[RawDebiasProjection] = []
@@ -79,32 +92,59 @@ class ShelfPosDebiaserService:
                     slot_position=exposure.slot_position,
                     remaining_hours=lot.remaining_hours,
                     stock_units=lot.stock_units,
+                    channel_ranks=tuple(sorted(cand.channel_ranks.items())),
                 )
             )
 
         scored, mean_ips = compute_snips_scores(projections, config)
-        all_items = tuple(
-            DebiasedRestockItem(
-                sku_id=proj.sku_id,
-                lot_id=proj.lot_id,
-                final_rank=rank_idx,
-                fused_score=proj.fused_score,
-                debiased_score=final_score,
-                examination_propensity=proj.examination_propensity,
-                clipped_ips_weight=proj.clipped_ips_weight,
-                snips_weight=snips_w,
-                smoothed_ctr=proj.smoothed_ctr,
-                shelf_tier=proj.shelf_tier,
-                slot_position=proj.slot_position,
-                remaining_hours=proj.remaining_hours,
-                stock_units=proj.stock_units,
+
+        def _group_key(row: tuple[RawDebiasProjection, float, float]) -> tuple[object, ...]:
+            return final_score_key(row[0], row[2])
+
+        blocks: list[TieGroupBlock[tuple[RawDebiasProjection, float, float]]] = (
+            build_tie_group_blocks(
+                scored,
+                group_key=_group_key,
+                member_id=lambda row: row[0].sku_id,
+                group_id_prefix="SHELF-TG",
             )
-            for rank_idx, (proj, snips_w, final_score) in enumerate(scored, start=1)
+        )
+        approved_blocks, overflow_blocks = split_blocks_by_capacity(
+            blocks, max(0, int(request.top_k))
         )
 
-        safe_top_k = max(0, int(request.top_k))
-        recommended = all_items[:safe_top_k]
-        truncated = all_items[safe_top_k:]
+        def _items(selected: list[TieGroupBlock[tuple[RawDebiasProjection, float, float]]]):
+            out: list[DebiasedRestockItem] = []
+            for block in selected:
+                for proj, snips_w, final_score in sorted(
+                    block.items, key=lambda row: (row[0].sku_id, row[0].lot_id)
+                ):
+                    out.append(
+                        DebiasedRestockItem(
+                            sku_id=proj.sku_id,
+                            lot_id=proj.lot_id,
+                            final_rank=block.tie_group_rank,
+                            fused_score=proj.fused_score,
+                            debiased_score=final_score,
+                            examination_propensity=proj.examination_propensity,
+                            clipped_ips_weight=proj.clipped_ips_weight,
+                            snips_weight=snips_w,
+                            smoothed_ctr=proj.smoothed_ctr,
+                            shelf_tier=proj.shelf_tier,
+                            slot_position=proj.slot_position,
+                            remaining_hours=proj.remaining_hours,
+                            stock_units=proj.stock_units,
+                            tie_group_id=block.tie_group_id,
+                            tie_group_rank=block.tie_group_rank,
+                            tie_group_size=block.tie_group_size,
+                            tie_group_members=block.tie_group_members,
+                        )
+                    )
+            return out
+
+        recommended = tuple(_items(approved_blocks))
+        truncated = tuple(_items(overflow_blocks))
+        all_items = recommended + truncated
         tiers_after = [item.shelf_tier for item in all_items]
 
         return ShelfDebiasResult(
@@ -115,4 +155,5 @@ class ShelfPosDebiaserService:
             mean_ips_weight=mean_ips,
             top_tier_exposure_share_before=compute_top_tier_share(tiers_before),
             top_tier_exposure_share_after=compute_top_tier_share(tiers_after),
+            tie_groups=summarize_tie_groups(recommended, truncated),
         )

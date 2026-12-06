@@ -72,7 +72,12 @@ class ShelfDebiasRequest:
 
 @dataclass(frozen=True)
 class DebiasedRestockItem:
-    """Final position-debiased restock recommendation item."""
+    """Final position-debiased restock recommendation item.
+
+    ``final_rank`` is a competition rank: items sharing both the debiased score and
+    the same fused evidence (and the same shelf-exposure evidence) share one rank and
+    one tie group.  ``tie_group_members`` lists every SKU in that cohort.
+    """
 
     sku_id: str
     lot_id: str
@@ -87,6 +92,10 @@ class DebiasedRestockItem:
     slot_position: int
     remaining_hours: float
     stock_units: int
+    tie_group_id: str = ""
+    tie_group_rank: int = 0
+    tie_group_size: int = 1
+    tie_group_members: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,12 +112,21 @@ class DebiasedRestockItem:
             "slot_position": self.slot_position,
             "remaining_hours": round(self.remaining_hours, 4),
             "stock_units": self.stock_units,
+            "tie_group_id": self.tie_group_id,
+            "tie_group_rank": self.tie_group_rank,
+            "tie_group_size": self.tie_group_size,
+            "tie_group_members": list(self.tie_group_members),
         }
 
 
 @dataclass(frozen=True)
 class ShelfDebiasResult:
-    """Output of M5 shelf position debiasing including truncated overflow for audit conservation."""
+    """Output of M5 shelf position debiasing including truncated overflow for audit conservation.
+
+    ``tie_groups`` documents every tie group and the single destination
+    (``approved`` / ``overflow``) it landed in, so a group can never be observed
+    straddling the capacity cutoff.
+    """
 
     policy_version: int
     policy_digest: str
@@ -117,6 +135,7 @@ class ShelfDebiasResult:
     mean_ips_weight: float
     top_tier_exposure_share_before: float
     top_tier_exposure_share_after: float
+    tie_groups: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,4 +146,5 @@ class ShelfDebiasResult:
             "mean_ips_weight": round(self.mean_ips_weight, 6),
             "top_tier_exposure_share_before": round(self.top_tier_exposure_share_before, 4),
             "top_tier_exposure_share_after": round(self.top_tier_exposure_share_after, 4),
+            "tie_groups": list(self.tie_groups),
         }

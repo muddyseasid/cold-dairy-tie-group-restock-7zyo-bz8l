@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cold_dairy_recall.core.dairy_wal_store import DairyWalStore, atomic_write_json
 from cold_dairy_recall.restock_audit_trail.contracts import (
@@ -12,6 +12,66 @@ from cold_dairy_recall.restock_audit_trail.contracts import (
     RestockAuditRecord,
     RestockAuditRequest,
 )
+
+
+def _tie_group_destinations(
+    items: Sequence[Any],
+    destination: str,
+) -> dict[str, set[str]]:
+    """Map tie group id -> set of destinations observed for its members."""
+    by_group: dict[str, set[str]] = {}
+    for item in items:
+        group_id = str(getattr(item, "tie_group_id", "") or "")
+        if group_id:
+            by_group.setdefault(group_id, set()).add(destination)
+    return by_group
+
+
+def verify_tie_group_consistency(request: RestockAuditRequest) -> tuple[bool, int, list[str]]:
+    """Verify that no tie group straddles approved and overflow, and members are conserved.
+
+    Rules enforced:
+    * Every tie group lands in exactly one destination (``跨截点须同去向``).
+    * Every emitted member belongs to its declared group and the group carries the full
+      member set; the count of emitted members per group equals ``tie_group_size``.
+    * Members sharing a rank never appear with differing ranks in the final ledger.
+    """
+    anomalies: list[str] = []
+    approved = request.debias_result.recommended_items
+    overflow = request.debias_result.truncated_items
+    destinations = _tie_group_destinations(approved, "approved")
+    for group_id, dests in _tie_group_destinations(overflow, "overflow").items():
+        destinations.setdefault(group_id, set()).update(dests)
+
+    emitted_by_group: dict[str, list[Any]] = {}
+    for item in list(approved) + list(overflow):
+        group_id = str(getattr(item, "tie_group_id", "") or "")
+        if group_id:
+            emitted_by_group.setdefault(group_id, []).append(item)
+
+    for group_id, items in emitted_by_group.items():
+        dests = destinations.get(group_id, set())
+        if len(dests) > 1:
+            anomalies.append(
+                f"Tie group {group_id} straddles partitions: {sorted(dests)}"
+            )
+        declared_size = int(getattr(items[0], "tie_group_size", 1))
+        declared_members = set(getattr(items[0], "tie_group_members", ()) or ())
+        emitted_members = {str(item.sku_id) for item in items}
+        if len(items) != declared_size:
+            anomalies.append(
+                f"Tie group {group_id} emitted {len(items)} of declared {declared_size} members"
+            )
+        if declared_members and emitted_members != declared_members:
+            anomalies.append(
+                f"Tie group {group_id} members {sorted(emitted_members)} do not match "
+                f"declared {sorted(declared_members)}"
+            )
+        ranks = {int(getattr(item, "final_rank", 0)) for item in items}
+        if len(ranks) != 1:
+            anomalies.append(f"Tie group {group_id} split across ranks {sorted(ranks)}")
+
+    return (not anomalies), len(emitted_by_group), anomalies
 
 
 def verify_restock_conservation(request: RestockAuditRequest) -> AuditConservationReport:
@@ -65,7 +125,12 @@ def verify_restock_conservation(request: RestockAuditRequest) -> AuditConservati
     if not lineage_ok:
         anomalies.append(f"Cross-module policy lineage mismatch: versions={versions}")
 
-    conservation_ok = disjoint_ok and count_ok and lineage_ok
+    tie_ok, tie_count, tie_anomalies = verify_tie_group_consistency(request)
+    anomalies.extend(tie_anomalies)
+
+    # A rank-cohort is consistent only if every approved/overflow group is intact; a
+    # ledger that straddles tie groups must not be declared conservation-ok.
+    conservation_ok = disjoint_ok and count_ok and lineage_ok and tie_ok
     return AuditConservationReport(
         unique_fused_candidates=len(fused_skus),
         approved_count=len(approved_skus),
@@ -75,6 +140,8 @@ def verify_restock_conservation(request: RestockAuditRequest) -> AuditConservati
         disjoint_partitions_ok=disjoint_ok,
         count_conservation_ok=count_ok,
         lineage_consistent_ok=lineage_ok,
+        tie_groups_consistent_ok=tie_ok,
+        tie_group_count=tie_count,
         conservation_ok=conservation_ok,
         anomalies=tuple(anomalies),
     )

@@ -46,7 +46,13 @@ class RrfFusionRequest:
 
 @dataclass(frozen=True)
 class FusedDairyCandidate:
-    """Calibrated candidate after scale-invariant multi-channel rank fusion."""
+    """Calibrated candidate after scale-invariant multi-channel rank fusion.
+
+    Candidates that share the same ``fused_score`` *and* the same supporting evidence
+    (identical per-channel ranks) are one tie group: they carry the same
+    competition ``fused_rank`` and expose the group id plus all member identifiers
+    so downstream shelf debiasing and the audit ledger can keep the cohort intact.
+    """
 
     sku_id: str
     lot_id: str
@@ -56,6 +62,10 @@ class FusedDairyCandidate:
     quantile_component: float
     channel_ranks: dict[str, int]
     contributing_channels: tuple[str, ...]
+    tie_group_id: str = ""
+    tie_group_rank: int = 0
+    tie_group_size: int = 1
+    tie_group_members: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +77,10 @@ class FusedDairyCandidate:
             "quantile_component": round(self.quantile_component, 6),
             "channel_ranks": dict(sorted(self.channel_ranks.items())),
             "contributing_channels": list(self.contributing_channels),
+            "tie_group_id": self.tie_group_id,
+            "tie_group_rank": self.tie_group_rank,
+            "tie_group_size": self.tie_group_size,
+            "tie_group_members": list(self.tie_group_members),
         }
 
 
@@ -82,6 +96,7 @@ class RrfFusionResult:
     cache_hit: bool
     dropped_non_finite: int
     active_channels: tuple[str, ...]
+    tie_groups: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,4 +108,5 @@ class RrfFusionResult:
             "cache_hit": self.cache_hit,
             "dropped_non_finite": self.dropped_non_finite,
             "active_channels": list(self.active_channels),
+            "tie_groups": list(self.tie_groups),
         }

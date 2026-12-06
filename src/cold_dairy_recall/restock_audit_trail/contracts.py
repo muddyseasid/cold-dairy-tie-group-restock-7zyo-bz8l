@@ -40,6 +40,8 @@ class AuditConservationReport:
     lineage_consistent_ok: bool
     conservation_ok: bool
     anomalies: tuple[str, ...]
+    tie_groups_consistent_ok: bool = True
+    tie_group_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +53,8 @@ class AuditConservationReport:
             "disjoint_partitions_ok": self.disjoint_partitions_ok,
             "count_conservation_ok": self.count_conservation_ok,
             "lineage_consistent_ok": self.lineage_consistent_ok,
+            "tie_groups_consistent_ok": self.tie_groups_consistent_ok,
+            "tie_group_count": self.tie_group_count,
             "conservation_ok": self.conservation_ok,
             "anomalies": list(self.anomalies),
         }
@@ -74,6 +78,7 @@ class RestockAuditRecord:
     truncated_overflow: tuple[dict[str, Any], ...]
     export_file: str | None
     created_at: str
+    tie_group_ledger: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +94,7 @@ class RestockAuditRecord:
             "approved_restock_list": list(self.approved_restock_list),
             "rejected_lot_records": list(self.rejected_lot_records),
             "truncated_overflow": list(self.truncated_overflow),
+            "tie_group_ledger": list(self.tie_group_ledger),
             "export_file": self.export_file,
             "created_at": self.created_at,
         }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from cold_dairy_recall.shelf_pos_debiaser.contracts import (
     ShelfDebiasConfig,
@@ -34,6 +34,7 @@ class RawDebiasProjection:
     slot_position: int
     remaining_hours: float
     stock_units: int
+    channel_ranks: tuple[tuple[str, int], ...] = ()
 
 
 def estimate_examination_propensity(
@@ -76,7 +77,11 @@ def compute_snips_scores(
     projections: Sequence[RawDebiasProjection],
     config: ShelfDebiasConfig,
 ) -> tuple[list[tuple[RawDebiasProjection, float, float]], float]:
-    """Apply optional SNIPS normalization and compute final position-debiased utility scores."""
+    """Apply optional SNIPS normalization and compute final position-debiased utility scores.
+
+    Ordering is evidence-only: a candidate's identifier is used merely to keep iteration
+    stable inside a cohort and never to break a tie between equally-scored candidates.
+    """
     if not projections:
         return [], 0.0
 
@@ -93,8 +98,31 @@ def compute_snips_scores(
         final_score = proj.fused_score * debiased_lift
         scored.append((proj, snips_w, final_score))
 
-    scored.sort(key=lambda row: (-row[2], -row[0].remaining_hours, row[0].sku_id, row[0].lot_id))
+    scored.sort(
+        key=lambda row: (
+            final_score_key(row[0], row[2]),
+            row[0].sku_id,
+            row[0].lot_id,
+        )
+    )
     return scored, mean_ips
+
+
+def final_score_key(proj: RawDebiasProjection, final_score: float) -> tuple[object, ...]:
+    """Canonical tie-group key: negated debiased score plus the full upstream evidence map.
+
+    Negation makes ascending sort order descending by score. Identically-scored
+    candidates with identical supporting evidence collapse into one tie group regardless
+    of their SKU ids, so the final rank is a pure function of score and evidence across
+    recomputations.
+    """
+    return (
+        -final_score,
+        -proj.fused_score,
+        proj.channel_ranks,
+        proj.shelf_tier,
+        proj.slot_position,
+    )
 
 
 def compute_top_tier_share(shelf_tiers: Sequence[int], window: int = 3) -> float:

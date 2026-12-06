@@ -181,6 +181,99 @@ class TestShelfPosDebiaser(unittest.TestCase):
         self.assertEqual(res.truncated_items, ())
         self.assertEqual(res.mean_ips_weight, 0.0)
 
+    def test_equal_score_and_evidence_members_share_final_rank(self) -> None:
+        """Same debiased score and evidence -> one rank, one tie group, ids never split it."""
+        fused = (
+            _fused("SKU-B", "LOT-B", 1, 0.016),
+            _fused("SKU-A", "LOT-A", 1, 0.016),
+        )
+        surviving = (_surviving("SKU-A", "LOT-A"), _surviving("SKU-B", "LOT-B"))
+        exposure = {
+            "SKU-A": ShelfExposureContext("SKU-A", 2, 1, 100, 20),
+            "SKU-B": ShelfExposureContext("SKU-B", 2, 1, 100, 20),
+        }
+        res = self.service.debias(
+            ShelfDebiasRequest(
+                fused_candidates=fused,
+                surviving_lots=surviving,
+                exposure_by_sku=exposure,
+                policy_version=1,
+                policy_digest="d1",
+                top_k=5,
+            )
+        )
+        self.assertEqual({item.final_rank for item in res.recommended_items}, {1})
+        self.assertEqual({item.tie_group_id for item in res.recommended_items}, {"SHELF-TG-1"})
+        self.assertEqual(res.recommended_items[0].tie_group_members, ("SKU-A", "SKU-B"))
+        recomputed = self.service.debias(
+            ShelfDebiasRequest(
+                fused_candidates=fused,
+                surviving_lots=surviving,
+                exposure_by_sku=exposure,
+                policy_version=1,
+                policy_digest="d1",
+                top_k=5,
+            )
+        )
+        self.assertEqual(
+            sorted((i.sku_id, i.final_rank) for i in res.recommended_items),
+            sorted((i.sku_id, i.final_rank) for i in recomputed.recommended_items),
+        )
+
+    def test_tie_group_straddling_cutoff_moves_whole_to_overflow(self) -> None:
+        """A group that cannot fit whole is deferred intact and never straddles the cutoff."""
+        fused = tuple(
+            _fused(f"SKU-{i}", f"LOT-{i}", 1, 0.016) for i in (1, 2, 3)
+        )
+        surviving = tuple(_surviving(f"SKU-{i}", f"LOT-{i}") for i in (1, 2, 3))
+        exposure = {
+            f"SKU-{i}": ShelfExposureContext(f"SKU-{i}", 2, 1, 100, 20) for i in (1, 2, 3)
+        }
+        res = self.service.debias(
+            ShelfDebiasRequest(
+                fused_candidates=fused,
+                surviving_lots=surviving,
+                exposure_by_sku=exposure,
+                policy_version=1,
+                policy_digest="d1",
+                top_k=2,
+            )
+        )
+        self.assertEqual(res.recommended_items, ())
+        self.assertEqual(len(res.truncated_items), 3)
+        self.assertEqual({item.tie_group_id for item in res.truncated_items}, {"SHELF-TG-1"})
+        group = next(g for g in res.tie_groups if g["tie_group_id"] == "SHELF-TG-1")
+        self.assertEqual(group["destinations"], ["overflow"])
+        self.assertTrue(group["same_destination"])
+
+    def test_later_group_fills_capacity_when_leading_group_is_oversized(self) -> None:
+        """An oversized leading cohort must not occupy a shelf slot it cannot fully use."""
+        fused = (
+            _fused("SKU-T1", "LOT-T1", 1, 0.020),
+            _fused("SKU-T2", "LOT-T2", 1, 0.020),
+            _fused("SKU-T3", "LOT-T3", 1, 0.020),
+            _fused("SKU-N1", "LOT-N1", 2, 0.010),
+        )
+        surviving = tuple(_surviving(x.sku_id, x.lot_id) for x in fused)
+        exposure = {
+            "SKU-T1": ShelfExposureContext("SKU-T1", 2, 1, 100, 20),
+            "SKU-T2": ShelfExposureContext("SKU-T2", 2, 1, 100, 20),
+            "SKU-T3": ShelfExposureContext("SKU-T3", 2, 1, 100, 20),
+            "SKU-N1": ShelfExposureContext("SKU-N1", 2, 1, 100, 20),
+        }
+        res = self.service.debias(
+            ShelfDebiasRequest(
+                fused_candidates=fused,
+                surviving_lots=surviving,
+                exposure_by_sku=exposure,
+                policy_version=1,
+                policy_digest="d1",
+                top_k=2,
+            )
+        )
+        self.assertEqual([item.sku_id for item in res.recommended_items], ["SKU-N1"])
+        self.assertEqual(len(res.truncated_items), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

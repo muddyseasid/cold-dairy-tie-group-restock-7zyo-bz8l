@@ -157,6 +157,82 @@ class TestDairyRrfCalibrator(unittest.TestCase):
         with self.assertRaises(ValueError):
             RrfCalibratorConfig(bm25_weight=0.0, graph_weight=0.0).validate()
 
+    def test_equal_scores_share_rank_and_never_split_by_id(self) -> None:
+        """IDs must not break a same-score/same-evidence tie; recompute keeps ranks."""
+        bm25 = tuple(
+            Bm25RecallCandidate(f"SKU-{i}", f"LOT-{i}", 1, 2.5, 0.5, ("鲜奶",))
+            for i in (3, 1, 2)
+        )
+        state = _make_state()
+        res = self.service.fuse(RrfFusionRequest("tie_q", bm25, (), state, top_k=10))
+        self.assertEqual(len(res.candidates), 3)
+        self.assertEqual({c.fused_rank for c in res.candidates}, {1})
+        self.assertEqual({c.tie_group_id for c in res.candidates}, {"RRF-TG-1"})
+        self.assertEqual(res.candidates[0].tie_group_members, ("SKU-1", "SKU-2", "SKU-3"))
+
+        # Recompute with identical input must reproduce identical rank assignment.
+        res2 = self.service.fuse(RrfFusionRequest("tie_q_other", bm25, (), state, top_k=10))
+        self.assertEqual(
+            sorted((c.sku_id, c.fused_rank) for c in res.candidates),
+            sorted((c.sku_id, c.fused_rank) for c in res2.candidates),
+        )
+
+    def test_tie_group_at_cutoff_is_deferred_whole_not_sliced(self) -> None:
+        """A 3-member tie group cannot fit into top_k=2, so it is dropped whole."""
+        bm25 = tuple(
+            Bm25RecallCandidate(f"SKU-{i}", f"LOT-{i}", 1, 2.5, 0.5, ("鲜奶",))
+            for i in (1, 2, 3)
+        )
+        res = self.service.fuse(RrfFusionRequest("cut_q", bm25, (), _make_state(), top_k=2))
+        self.assertEqual(res.candidates, ())
+        self.assertEqual(res.tie_groups, ())
+
+    def test_oversized_group_does_not_crowd_out_other_groups(self) -> None:
+        """A leading oversized group is deferred whole; a later group may still fill capacity."""
+        bm25 = (
+            Bm25RecallCandidate("SKU-T1", "LOT-T1", 1, 9.0, 0.5, ("鲜奶",)),
+            Bm25RecallCandidate("SKU-T2", "LOT-T2", 1, 9.0, 0.5, ("鲜奶",)),
+            Bm25RecallCandidate("SKU-T3", "LOT-T3", 1, 9.0, 0.5, ("鲜奶",)),
+            Bm25RecallCandidate("SKU-N1", "LOT-N1", 2, 1.0, 0.5, ("鲜奶",)),
+        )
+        graph = (FlavorRecallCandidate("SKU-N1", "LOT-N1", 1, 0.3, 0.0, ("原味",)),)
+        res = self.service.fuse(RrfFusionRequest("crowd_q", bm25, graph, _make_state(), top_k=2))
+        self.assertFalse(res.degraded)
+        self.assertEqual([c.sku_id for c in res.candidates], ["SKU-N1"])
+        self.assertEqual(res.candidates[0].tie_group_size, 1)
+        self.assertEqual(res.candidates[0].tie_group_members, ("SKU-N1",))
+
+    def test_recompute_failure_retains_previous_pool_and_ranks(self) -> None:
+        """A failed rebuild keeps the old pool/tie groups instead of a torn snapshot."""
+        bm25 = tuple(
+            Bm25RecallCandidate(f"SKU-{i}", f"LOT-{i}", 1, 2.5, 0.5, ("鲜奶",))
+            for i in (1, 2)
+        )
+        state_v1 = _make_state(version=1, digest="sha256_v1")
+        r1 = self.service.fuse(RrfFusionRequest("same_q", bm25, (), state_v1, top_k=10))
+        self.assertEqual([c.fused_rank for c in r1.candidates], [1, 1])
+
+        original = self.service._compute_pool
+
+        def _boom(request, config):  # noqa: ANN001, ANN202
+            raise RuntimeError("upstream rebuild failed")
+
+        self.service._compute_pool = _boom  # type: ignore[assignment]
+        try:
+            state_v2 = _make_state(version=2, digest="sha256_v2")
+            r2 = self.service.fuse(RrfFusionRequest("same_q", bm25, (), state_v2, top_k=10))
+        finally:
+            self.service._compute_pool = original  # type: ignore[assignment]
+
+        self.assertTrue(r2.cache_hit)
+        self.assertIn("STALE_FALLBACK", r2.degraded_reason)
+        self.assertEqual(r2.policy_version, 1)
+        self.assertEqual(r2.policy_digest, "sha256_v1")
+        self.assertEqual([c.fused_rank for c in r2.candidates], [1, 1])
+        self.assertEqual(r2.candidates[0].tie_group_id, r1.candidates[0].tie_group_id)
+        self.assertEqual(self.service.stale_fallback_count, 1)
+        self.assertIsNotNone(self.service.last_recompute_error)
+
 
 if __name__ == "__main__":
     unittest.main()

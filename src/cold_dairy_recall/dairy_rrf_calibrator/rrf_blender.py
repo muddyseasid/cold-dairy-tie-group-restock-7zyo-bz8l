@@ -1,4 +1,22 @@
-"""Scale-invariant RRF & quantile rank fusion engine with empty-recall safety."""
+"""Scale-invariant RRF & quantile rank fusion engine with tie-group-safe truncation.
+
+Ranking semantics
+-----------------
+
+* Within one recall channel, candidates with an *equal* finite score share one
+  competition rank (``1, 1, 3, ...``); a candidate is never pushed down merely
+  because its ``sku_id`` sorts differently.  This keeps ordinal ranks a pure
+  function of the score, so any positive monotonic rescaling (``s -> 1000*s + 500``)
+  yields identical ranks and identical fused scores.
+* After fusion, candidates that share the same fused score **and** the same
+  supporting evidence (identical per-channel ranks) form one tie group.  Every
+  member of the group carries the same ``fused_rank``, the group id, its size and
+  all member identifiers.  Identifiers are only used to order members *inside* a
+  group for stable iteration, never to split a group's rank.
+* The candidate pool is truncated by :func:`split_blocks_by_capacity`, so a tie
+  group that cannot fit wholly inside ``top_k`` is deferred in its entirety
+  instead of being sliced at the boundary.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +24,12 @@ import math
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
+from cold_dairy_recall.core.tie_grouping import (
+    TieGroupBlock,
+    build_tie_group_blocks,
+    split_blocks_by_capacity,
+    summarize_tie_groups,
+)
 from cold_dairy_recall.dairy_rrf_calibrator.contracts import (
     FusedDairyCandidate,
     RrfCalibratorConfig,
@@ -24,10 +48,12 @@ class ChannelEntry:
 def rank_channel_entries(
     entries: Sequence[ChannelEntry],
 ) -> tuple[list[tuple[str, str, int]], int]:
-    """Sort a channel by descending finite score into 1-based ordinal ranks.
+    """Sort a channel by descending finite score into competition ranks.
 
-    Any positive monotonic transformation (e.g., s -> 1000*s + 500) preserves exact
-    ordinal ranks and guarantees scale invariance.
+    Equal scores receive equal ranks and the next distinct score jumps past the
+    tie (``1, 1, 3``).  Any positive monotonic transformation (e.g.,
+    ``s -> 1000*s + 500``) preserves score equality and exact ordinal ranks, which
+    guarantees scale invariance while never splitting a tie by identifier.
     """
     valid: list[ChannelEntry] = []
     dropped = 0
@@ -48,8 +74,30 @@ def rank_channel_entries(
         best_by_sku.values(),
         key=lambda item: (-item.raw_score, item.sku_id, item.lot_id),
     )
-    ranked = [(item.sku_id, item.lot_id, rank_idx) for rank_idx, item in enumerate(ordered, start=1)]
+    ranked: list[tuple[str, str, int]] = []
+    competition_rank = 0
+    previous_score: float | None = None
+    for position, item in enumerate(ordered, start=1):
+        if previous_score is None or item.raw_score != previous_score:
+            competition_rank = position
+            previous_score = item.raw_score
+        ranked.append((item.sku_id, item.lot_id, competition_rank))
     return ranked, dropped
+
+
+def _evidence_key(
+    fused_score: float,
+    channel_ranks: Mapping[str, int],
+) -> tuple[float, int, int, tuple[tuple[str, int], ...]]:
+    """Canonical evidence signature in ascending sort order (higher score first).
+
+    Two candidates share this key iff they have the same fused score *and* the same
+    supporting evidence (identical per-channel ranks).  The first element negates the
+    score so plain ascending sort yields descending score order.
+    """
+    ordered_ranks = tuple(sorted(channel_ranks.items()))
+    min_rank = min(rank for _, rank in ordered_ranks) if ordered_ranks else 0
+    return (-fused_score, -len(ordered_ranks), min_rank, ordered_ranks)
 
 
 def blend_heterogeneous_channels(
@@ -57,15 +105,23 @@ def blend_heterogeneous_channels(
     channel_weights: Mapping[str, float],
     config: RrfCalibratorConfig,
     top_k: int,
-) -> tuple[tuple[FusedDairyCandidate, ...], bool, str, int, tuple[str, ...]]:
+) -> tuple[
+    tuple[FusedDairyCandidate, ...],
+    bool,
+    str,
+    int,
+    tuple[str, ...],
+    tuple[dict[str, object], ...],
+]:
     """Fuse arbitrary heterogeneous recall channels via RRF + quantile rank blending.
 
-    Handles  (scale invariance across incommensurable channel scales) and
-     (safe empty/degraded recall semantics without ZeroDivisionError).
+    Handles strict scale invariance across incommensurable channel scales and safe
+    empty/degraded recall semantics without ZeroDivisionError.  Returns the fused
+    candidates together with the tie-group summary of the delivered pool.
     """
     config.validate()
     if top_k <= 0:
-        return (), True, "NON_POSITIVE_TOP_K", 0, ()
+        return (), True, "NON_POSITIVE_TOP_K", 0, (), ()
 
     ranked_by_channel: dict[str, list[tuple[str, str, int]]] = {}
     empty_channels: list[str] = []
@@ -82,7 +138,7 @@ def blend_heterogeneous_channels(
     active_channels = tuple(sorted(ranked_by_channel.keys()))
     if not active_channels:
         reason = "ALL_SCORES_NON_FINITE" if total_dropped > 0 else "ALL_CHANNELS_EMPTY"
-        return (), True, reason, total_dropped, ()
+        return (), True, reason, total_dropped, (), ()
 
     active_weight_sum = math.fsum(
         max(0.0, float(channel_weights.get(ch, 0.0))) for ch in active_channels
@@ -123,28 +179,48 @@ def blend_heterogeneous_channels(
         fused = (1.0 - q_ratio) * r_comp + q_ratio * q_comp
         scored_skus.append((sku_id, fused, r_comp, q_comp))
 
+    # Deterministic ordering by evidence only, with an identifier tiebreak purely for
+    # stable iteration *within* a group.  The identifier never participates in the group
+    # key, so identically-scored/identically-evidenced candidates share one rank.
     scored_skus.sort(
         key=lambda item: (
-            -item[1],
-            -len(ranks_by_sku[item[0]]),
-            min(ranks_by_sku[item[0]].values()),
+            _evidence_key(item[1], ranks_by_sku[item[0]]),
             item[0],
+            lot_by_sku[item[0]],
         )
     )
 
-    fused_candidates = tuple(
-        FusedDairyCandidate(
-            sku_id=sku_id,
-            lot_id=lot_by_sku[sku_id],
-            fused_rank=idx,
-            fused_score=fused_score,
-            rrf_component=r_comp,
-            quantile_component=q_comp,
-            channel_ranks=ranks_by_sku[sku_id],
-            contributing_channels=tuple(sorted(ranks_by_sku[sku_id].keys())),
-        )
-        for idx, (sku_id, fused_score, r_comp, q_comp) in enumerate(scored_skus[:top_k], start=1)
+    blocks: list[TieGroupBlock[tuple[str, float, float, float]]] = build_tie_group_blocks(
+        scored_skus,
+        group_key=lambda item: _evidence_key(item[1], ranks_by_sku[item[0]]),
+        member_id=lambda item: item[0],
+        group_id_prefix="RRF-TG",
     )
+    approved_blocks, _overflow_blocks = split_blocks_by_capacity(blocks, top_k)
+
+    fused_candidates_list: list[FusedDairyCandidate] = []
+    for block in approved_blocks:
+        # Keep the block's internal member order deterministic without affecting rank.
+        for sku_id, fused_score, r_comp, q_comp in sorted(
+            block.items, key=lambda item: (item[0], lot_by_sku[item[0]])
+        ):
+            fused_candidates_list.append(
+                FusedDairyCandidate(
+                    sku_id=sku_id,
+                    lot_id=lot_by_sku[sku_id],
+                    fused_rank=block.tie_group_rank,
+                    fused_score=fused_score,
+                    rrf_component=r_comp,
+                    quantile_component=q_comp,
+                    channel_ranks=ranks_by_sku[sku_id],
+                    contributing_channels=tuple(sorted(ranks_by_sku[sku_id].keys())),
+                    tie_group_id=block.tie_group_id,
+                    tie_group_rank=block.tie_group_rank,
+                    tie_group_size=block.tie_group_size,
+                    tie_group_members=block.tie_group_members,
+                )
+            )
+    fused_candidates = tuple(fused_candidates_list)
 
     degraded = bool(empty_channels) or total_dropped > 0
     if empty_channels:
@@ -154,4 +230,5 @@ def blend_heterogeneous_channels(
     else:
         reason = "OK"
 
-    return fused_candidates, degraded, reason, total_dropped, active_channels
+    tie_groups = summarize_tie_groups(fused_candidates, ())
+    return fused_candidates, degraded, reason, total_dropped, active_channels, tie_groups

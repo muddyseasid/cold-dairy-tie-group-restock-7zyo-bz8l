@@ -55,7 +55,16 @@
 - **分区互斥**：`approved_skus`、`blocked_skus` 与 `truncated_skus` 两两交集必须为空，禁售批次绝不可泄漏至推荐单或截断溢出区。
 - **数量守恒**：`len(fused_skus) == len(approved_skus) + len(blocked_in_fused_skus) + len(truncated_skus)`。
 - **版本血缘一致**：M6 状态快照、M3 融合结果、M4 拦截结果与 M5 纠偏结果的 `policy_version` 与 `policy_digest` 必须完全一致。
+- **并列组不拆分**：M5 终排的每个 `tie_group_id` 只能落入 `approved` 或 `overflow` 其中一个去向（`same_destination=True`）；台账 `tie_group_ledger` 保留组号、共享秩、成员全集与单一去向。出现跨截点拆分时 `tie_groups_consistent_ok=False` 且 `conservation_ok=False`。
 - **原子落盘**：审计 JSON 导出采用同目录临时文件写入、`flush`、`os.fsync` 后执行 `os.replace`，确保不会出现半写入残缺文件。
+
+### 3.1 同分同秩与有限仓位截断语义
+
+- **同分同证据→同秩**：M3 融合后 `fused_score` 与逐路 `channel_ranks` 完全相同的候选构成一个并列组，共享同一竞争秩（`1,1,3…`），编号仅用于组内稳定遍历，绝不因编号大小拆开秩。
+- **通道内同分并列**：单路召回内有限分相等的候选同样共享竞争秩，保证 `s→1000*s+500` 等正单调变换下秩与融合分不变。
+- **整组占位与有限仓位**：`split_blocks_by_capacity` 仅在整组可完整放入剩余仓位时才纳入 `approved`；放不下的整组整体进入 `overflow`，不切分并列组。被推迟的整组不占用仓位，后续较小候选可继续填充剩余仓位，避免“整组占位守住同分同秩却挤掉后续候选”。
+- **重算确定性**：相同输入重算时，同分同证据候选的秩与组号保持一致（组号由确定性排序后的组序派生）。
+- **上游变更原子重算**：M3 融合池以 `query_signature + policy_version + policy_digest + 融合权重/配置 + 候选秩` 组成缓存键；M7 台账以 `policy_version + policy_digest + 融合池 + 曝光证据 + 并列组` 组成快照键。键变化时整组融合池/台账一次性重算并原子换键；重算抛错时保留旧版本（`STALE_FALLBACK` / `ledger_fallback`），不落盘半版本。
 
 ## 4. HTTP 诊断与推理接口
 
